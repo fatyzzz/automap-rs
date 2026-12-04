@@ -195,6 +195,19 @@ fn cmd_chain(a: &Args) -> Res {
     Ok(())
 }
 
+/// The git revision Bitwig logs at start ("Starting application version <V> revision <40 hex>"), read from the jar.
+fn jar_revision(jar: &Path) -> Option<String> {
+    use std::io::Read;
+    let mut z = zip::ZipArchive::new(std::fs::File::open(jar).ok()?).ok()?;
+    let mut b = Vec::new();
+    z.by_name("com/bitwig/flt/app/BitwigStudioMain.class").ok()?.read_to_end(&mut b).ok()?;
+    let s = String::from_utf8_lossy(&b);
+    let rest = &s[s.find("Starting application version ")?..];
+    let hex = &rest[rest.find(" revision ")? + 10..];
+    let rev: String = hex.chars().take_while(|c| c.is_ascii_hexdigit()).collect();
+    (rev.len() == 40).then_some(rev)
+}
+
 fn cmd_build(a: &Args) -> Res {
     let maps = PathBuf::from(a.req("maps"));
     let jar = PathBuf::from(a.req("jar"));
@@ -269,7 +282,12 @@ fn cmd_build(a: &Args) -> Res {
     for s in srcs.into_iter().filter(|s| **s != target) {
         bl.push(known.get(s).cloned().ok_or(e1(format!("build {} not in the source pack's builds.json", s)))?);
     }
-    bl.push(build_entry(&target, &y_sha));
+    let mut entry = build_entry(&target, &y_sha);
+    // BML 0.36.0-dev.17-fz.2+ also picks a pack by the jar's revision (a rebuilt jar of the same build)
+    if let Some(r) = jar_revision(&jar) {
+        entry["bitwig_revision"] = json!(r);
+    }
+    bl.push(entry);
     let truth = packs.get(&target).map(|p| Pack::open(p).map(|p| p.remaps)).transpose().map_err(e1)?;
     let mods = mods::find_mods(&mods_dirs(a, vec![]));
     let so = chain::step(&m, &x_key, &xp.remaps, &target, &y_sha, &out, &bl, truth.as_ref(), &mods, a.flag("confidence"), &log).map_err(e1)?;
