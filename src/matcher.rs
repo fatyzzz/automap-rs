@@ -890,6 +890,52 @@ impl<'m> Matcher<'m> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::classfile::parse_class;
+    use crate::testutil::{class_bytes, ClassDef, Op};
+
+    /// A tiny build; `n` renames the obfuscated names.
+    fn build(n: &dyn Fn(&'static str) -> &'static str) -> Model {
+        let ab = n("ab");
+        let lab: &'static str = Box::leak(format!("L{};", ab).into_boxed_str());
+        let defs = vec![
+            ClassDef {
+                name: "com/bw/Engine",
+                sup: "java/lang/Object",
+                fields: vec![("core", lab)],
+                methods: vec![("start", "()V", vec![Op::Aload0, Op::Get("com/bw/Engine", "core", lab), Op::Call(ab, n("go"), "()V")])],
+            },
+            ClassDef {
+                name: ab,
+                sup: "java/lang/Object",
+                fields: vec![(n("q"), "I")],
+                methods: vec![
+                    (n("go"), "()V", vec![Op::Ldc("hello engine"), Op::Aload0, Op::Get(ab, n("q"), "I")]),
+                    (n("hm"), "()V", vec![Op::Ldc("other text")]),
+                ],
+            },
+        ];
+        let raw = defs.iter().map(|d| parse_class(&class_bytes(d), true).unwrap()).collect();
+        Model::from_classes(raw, "t", true)
+    }
+
+    #[test]
+    fn tiny_match() {
+        let a = build(&|s| s);
+        let b = build(&|s| match s {
+            "ab" => "cd",
+            "go" => "zz",
+            "hm" => "yy",
+            "q" => "pp",
+            x => x,
+        });
+        let quiet = |_: &str| {};
+        let m = Matcher::new(&a, &b, &quiet).run(12);
+        assert_eq!(m.cm[&intern("ab")].0.as_str(), "cd");
+        let k = |n: &str, d: &str| (b'M', intern(n), intern(d));
+        assert_eq!(m.mm[&(intern("ab"), k("go", "()V"))].0 .1 .1.as_str(), "zz");
+        assert_eq!(m.mm[&(intern("ab"), k("hm", "()V"))].0 .1 .1.as_str(), "yy");
+        assert_eq!(m.mm[&(intern("ab"), (b'F', intern("q"), intern("I")))].0 .1 .1.as_str(), "pp");
+    }
     #[test]
     fn arity_counts() {
         assert_eq!(arity("(I[[LA;JLjava/lang/String;)V"), 4);

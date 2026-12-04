@@ -15,6 +15,8 @@ mod mods;
 mod remap;
 mod sym;
 mod util;
+#[cfg(test)]
+mod testutil;
 
 use chain::{build_entry, Pack, MIN_CONF};
 use matcher::Matcher;

@@ -404,3 +404,29 @@ pub fn read_jar_bytes(bytes: &[u8], with_code: bool) -> R<Vec<ClassInfo>> {
     }
     Ok(out)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testutil::{class_bytes, ClassDef, Op};
+    #[test]
+    fn parses_names_and_code() {
+        let b = class_bytes(&ClassDef {
+            name: "com/bw/Engine",
+            sup: "java/lang/Object",
+            fields: vec![("core", "Lab;")],
+            methods: vec![("start", "()V", vec![Op::Ldc("hi"), Op::Aload0, Op::Get("com/bw/Engine", "core", "Lab;"), Op::Call("ab", "go", "(I)V")])],
+        });
+        let c = parse_class(&b, true).unwrap();
+        assert_eq!(c.name.as_str(), "com/bw/Engine");
+        assert_eq!(c.sup.unwrap().as_str(), "java/lang/Object");
+        assert_eq!((c.fields[0].0.as_str(), c.fields[0].1.as_str()), ("core", "Lab;"));
+        let m = &c.methods[0];
+        assert_eq!((m.name.as_str(), m.desc.as_str()), ("start", "()V"));
+        assert_eq!(m.strings.iter().map(|s| s.as_str()).collect::<Vec<_>>(), vec!["hi"]);
+        assert_eq!(m.calls, vec![(intern("ab"), intern("go"), intern("(I)V"))]);
+        assert_eq!(m.fields[0].1, (intern("com/bw/Engine"), intern("core"), intern("Lab;")));
+        assert_eq!(m.ninsn, 5);
+        assert!(parse_class(&b[..20], true).is_err());
+    }
+}

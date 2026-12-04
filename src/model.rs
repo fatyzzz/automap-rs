@@ -166,7 +166,10 @@ impl Model {
     }
 
     pub fn from_jar(path: &Path, label: &str, code: bool) -> Result<Model, String> {
-        let raw = read_jar(path, code)?;
+        Ok(Self::from_classes(read_jar(path, code)?, label, code))
+    }
+
+    pub fn from_classes(raw: Vec<crate::classfile::ClassInfo>, label: &str, code: bool) -> Model {
         let mut m = Model { label: label.into(), has_code: code, ..Default::default() };
         let mut decl: Vec<(Sym, Vec<MemId>)> = Vec::with_capacity(raw.len());
         // members first (parallel conversion), then the class table
@@ -233,7 +236,7 @@ impl Model {
                 }
             }
         }
-        Ok(m)
+        m
     }
 
     fn mention(&mut self, owner: Sym, key: Key) {

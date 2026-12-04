@@ -602,3 +602,42 @@ pub fn run(builds: &[(String, PathBuf)], start_pack: &Path, out_dir: &Path, offi
     }
     Ok(report)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sym::intern;
+    #[test]
+    fn pack_roundtrip() {
+        let dir = std::env::temp_dir().join(format!("automap-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let i = intern;
+        let rows: Rows = vec![
+            (Row::h(i("ab"), i("java/lang/Object")), 1.0),
+            (Row::c(i("ab"), i("cd")), 0.9),
+            (Row::c(i("ef"), i("gh")), 0.3), // below MIN_CONF: left out
+            (Row::m(b'M', [i("ab"), i("go"), i("(Lab;)V"), i("cd"), i("zz"), i("(Lcd;)V")]), 0.95),
+        ];
+        let mut by = BTreeMap::new();
+        by.insert("macos-6.1.4".to_string(), rows);
+        let builds = vec![build_entry("macos-6.1.4", "aa"), build_entry("macos-6.1.7", "bb")];
+        let p = Pack::write(&dir.join("macos-6.1.7-auto1"), "macos-6.1.7-auto1", "macos-6.1.7", "bb", &builds, &by, MIN_CONF, true).unwrap();
+        let f = &p.remaps["macos-6.1.4"];
+        assert!(f.ends_with("remap/macos-6.1.4__macos-6.1.7.tsv.gz"));
+        let mut lines = Vec::new();
+        crate::remap::for_each_row(f, |r| lines.push(r.join("\t"))).unwrap();
+        assert_eq!(lines, vec!["H\tab\tjava/lang/Object", "C\tab\tcd", "M\tab\tgo\t(Lab;)V\tcd\tzz\t(Lcd;)V"]);
+        let meta: Value = serde_json::from_str(&std::fs::read_to_string(p.path.join("map.json")).unwrap()).unwrap();
+        assert_eq!(meta["format"], FORMAT);
+        assert_eq!(meta["target_build_key"], "macos-6.1.7");
+        for (rel, h) in meta["file_sha256"].as_object().unwrap() {
+            assert_eq!(&crate::util::sha256_file(&p.path.join(rel)).unwrap(), h.as_str().unwrap());
+        }
+        assert_eq!(meta["file_sha256"].as_object().unwrap().len(), 2);
+        assert_eq!(p.builds.len(), 2);
+        assert!(dir.join("macos-6.1.7-auto1.confidence.tsv.gz").exists());
+        let sm = SrcMap::load(f).unwrap();
+        assert_eq!(sm.to_x(&(b'C', i("ab"), i(""), i("")), false), Some((b'C', i("cd"), i(""), i(""))));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
