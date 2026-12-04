@@ -1,0 +1,22 @@
+[package]
+name = "automap"
+version = "0.1.0"
+edition = "2021"
+description = "Bitwig BML map-pack generator (Rust port of automap)"
+publish = false
+
+[[bin]]
+name = "automap"
+path = "src/main.rs"
+
+[dependencies]
+zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+rayon = "1"
+sha2 = "0.10"
+serde_json = { version = "1", features = ["preserve_order"] }
+indexmap = "2"
+
+[profile.release]
+lto = "thin"
+codegen-units = 4
