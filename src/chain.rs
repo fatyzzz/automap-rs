@@ -10,7 +10,7 @@ use crate::matcher::Matcher;
 use crate::model::{real_member_name, Model};
 use crate::modres::{Decision, ModResolver};
 use crate::mods::{cref, mod_constraints, mod_refs, ref_str, Mod, Ref};
-use crate::remap::{self, compose, direct_rows, score_rows, translate_desc, Remap, Row, Rows};
+use crate::remap::{self, compose, direct_rows, fits, overlay, score_rows, translate_desc, Remap, Row, Rows};
 use crate::sym::{FxMap, IMap, Sym};
 use crate::util::{sha256_file, write_json, Log};
 use flate2::write::GzEncoder;
@@ -323,6 +323,15 @@ pub fn check_mods(m: &Matcher, x_key: &str, y_key: &str, x_remaps: &BTreeMap<Str
             }
         }
         for r in &p.refs {
+            // a re-packed jar of X's build: a row the overlay kept as it is stays
+            if m.same && r.0 != b'C' {
+                if let Some(Some((row, _))) = rows.get(&ref_key(r)) {
+                    if fits(m, row.f[1], (row.f[3], row.kind, row.f[4], row.f[5])) {
+                        rep.inc("accepted");
+                        continue;
+                    }
+                }
+            }
             let v = p.tx[r];
             let d: Option<Decision>;
             if let Some(&kv) = p.kept.get(r) {
@@ -462,12 +471,19 @@ pub struct StepOut {
 }
 
 /// One link of the chain: X's remaps carried to Y, mods checked, pack written.
+/// `pack_id` None: "<y_key>-auto1". x_key == y_key (a re-packed jar of X's build): X's remaps go through the match, no X__X.
 #[allow(clippy::too_many_arguments)]
-pub fn step(m: &Matcher, x_key: &str, x_remaps: &BTreeMap<String, PathBuf>, y_key: &str, y_sha: &str, out_dir: &Path, builds: &[Value], truth: Option<&BTreeMap<String, PathBuf>>, mods: &[Mod], confidence: bool, log: &Log) -> Result<StepOut, String> {
+pub fn step(m: &Matcher, x_key: &str, x_remaps: &BTreeMap<String, PathBuf>, y_key: &str, y_sha: &str, out_dir: &Path, builds: &[Value], truth: Option<&BTreeMap<String, PathBuf>>, mods: &[Mod], confidence: bool, pack_id: Option<&str>, log: &Log) -> Result<StepOut, String> {
     let srcs: Vec<(&String, &PathBuf)> = x_remaps.iter().filter(|(s, _)| s.as_str() != y_key).collect();
-    let composed: Vec<Result<(String, Rows), String>> = srcs.par_iter().map(|(s, p)| remap::read(p).map(|r| ((*s).clone(), compose(&r, m)))).collect();
+    let same = m.same;
+    let composed: Vec<Result<(String, Rows), String>> = srcs
+        .par_iter()
+        .map(|(s, p)| remap::read(p).map(|r| ((*s).clone(), if same { overlay(&r, m).0 } else { compose(&r, m) })))
+        .collect();
     let mut rows: BTreeMap<String, Rows> = BTreeMap::new();
-    rows.insert(x_key.to_string(), direct_rows(m));
+    if x_key != y_key {
+        rows.insert(x_key.to_string(), direct_rows(m));
+    }
     for c in composed {
         let (s, r) = c?;
         rows.insert(s, r);
@@ -475,7 +491,7 @@ pub fn step(m: &Matcher, x_key: &str, x_remaps: &BTreeMap<String, PathBuf>, y_ke
     log.stage("mods", 70.0, "checking installed mods");
     let mreps = check_mods(m, x_key, y_key, x_remaps, &mut rows, truth, mods, log)?;
     log.stage("write", 85.0, "writing the pack");
-    let id = format!("{}-auto1", y_key);
+    let id = pack_id.map_or_else(|| format!("{}-auto1", y_key), str::to_string);
     let pack = Pack::write(&out_dir.join(&id), &id, y_key, y_sha, builds, &rows, MIN_CONF, confidence)?;
     let mut score = BTreeMap::new();
     if let Some(truth) = truth {
@@ -592,7 +608,7 @@ pub fn run(builds: &[(String, PathBuf)], start_pack: &Path, out_dir: &Path, offi
                 Some(p) => Some(Pack::open(p)?.remaps),
                 None => None,
             };
-            let so = step(&m, x, &xp.remaps.clone(), y, &sha_of[y], &out_dir.join(label), &bl, truth.as_ref(), mods, confidence, log)?;
+            let so = step(&m, x, &xp.remaps.clone(), y, &sha_of[y], &out_dir.join(label), &bl, truth.as_ref(), mods, confidence, None, log)?;
             report.push(json!({"chain": label, "step": format!("{}->{}", x, y), "classes": m.cm.len(), "classes_a": ma.classes.len(),
                 "members": m.mm.len(), "mods": so.mods.iter().map(|r| r.json(false)).collect::<Vec<_>>(), "score": so.score,
                 "seconds": t0.elapsed().as_secs_f64().round()}));

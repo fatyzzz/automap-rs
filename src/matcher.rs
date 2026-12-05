@@ -82,6 +82,8 @@ pub struct Matcher<'m> {
     pub mm: IMap<MRef, (MRef, f64, How)>,
     pub rmm: FxMap<MRef, MRef>,
     pub code: bool,
+    /// B is a re-packed jar of A's build (see same_build)
+    pub same: bool,
     used: [FxMap<Sym, Vec<(Sym, MemId)>>; 2],
     names: [FxMap<Sym, Vec<(Sym, MemId)>>; 2],
     ovd: [FxMap<Sym, IMap<MRef, MemId>>; 2],
@@ -136,6 +138,7 @@ impl<'m> Matcher<'m> {
             mm: IMap::default(),
             rmm: FxMap::default(),
             code: a.has_code && b.has_code,
+            same: false,
             used,
             names,
             ovd,
@@ -268,6 +271,42 @@ impl<'m> Matcher<'m> {
     }
 
     // ---- passes ---------------------------------------------------------------
+    /// B holds member k of class n: through n's hierarchy, or (an unobfuscated name) from a library parent B doesn't hold.
+    pub fn b_has_member(&self, n: Sym, k: &Key) -> bool {
+        let b = self.b;
+        b.has(n)
+            && (b.resolve(n, *k).is_some()
+                || (real_member_name(k.1.as_str())
+                    && std::iter::once(n).chain(b.ancestors(n).iter().copied()).any(|c| b.classes[&c].parents.iter().any(|p| p.as_str() != "java/lang/Object" && !b.has(*p)))))
+    }
+
+    /// The same build (a re-packed or patched jar of it): when nearly every class of A is in B under its own name with
+    /// all its root members (name and descriptor), names were not reshuffled, so every same-named class and member is
+    /// itself. The 90% gate keeps two different builds, where a small obfuscated class can coincide by chance, out.
+    fn same_build(&mut self) {
+        let a = self.a;
+        let whole = |n: &Sym, c: &Cls| self.b.has(*n) && c.members.keys().all(|k| self.b_has_member(*n, k));
+        let same = a.classes.iter().filter(|(n, c)| whole(n, c)).count();
+        if a.classes.is_empty() || same * 10 < a.classes.len() * 9 {
+            return;
+        }
+        let keep: Vec<(Sym, f64, Vec<Key>)> = a
+            .classes
+            .iter()
+            .filter(|(n, _)| self.b.has(**n))
+            .map(|(&n, c)| (n, if whole(&n, c) { 1.0 } else { 0.9 }, c.members.keys().copied().filter(|k| self.b_has_member(n, k)).collect()))
+            .collect();
+        self.same = true;
+        let (mut nc, mut nm) = (0, 0);
+        for (n, conf, ks) in keep {
+            nc += self.add_class(n, n, conf, "same-build") as usize;
+            for k in ks {
+                nm += self.add_member(n, k, n, k, 1.0, "same-build") as usize;
+            }
+        }
+        (self.log)(&format!("same build: {} of {} classes whole, {} classes and {} members kept as they are", same, a.classes.len(), nc, nm));
+    }
+
     fn anchors(&mut self) {
         let mut n = 0;
         for &name in self.a.classes.keys() {
@@ -850,6 +889,7 @@ impl<'m> Matcher<'m> {
 
     // ---- driver -----------------------------------------------------------------
     pub fn run(mut self, max_rounds: usize) -> Self {
+        self.same_build();
         self.anchors();
         for r in 0..max_rounds {
             let mut e = 0;

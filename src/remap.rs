@@ -136,6 +136,33 @@ pub fn compose(r: &Remap, m: &Matcher) -> Rows {
     rows
 }
 
+/// A member row's target (named `sn` in the source build) is in B as it is.
+pub fn fits(m: &Matcher, sn: Sym, x: MemKey) -> bool {
+    // a name the source build shares is not obfuscated: a JDK/library member (equals, out, run) the class still inherits
+    // shortcut: trusts that B still extends the same library class, Doctor's PREPARE run catches it if not
+    (sn == x.2 && m.b.has(x.0)) || m.b_has_member(x.0, &(x.1, x.2, x.3))
+}
+
+/// Human remap S->A laid over a re-packed jar B of A's build: every row whose target is in B as it is (class, or member
+/// with the same name and descriptor) is kept verbatim; only the others go through the match (`compose`), and a row the
+/// match can't carry is dropped alone. Returns the rows and how many were kept verbatim.
+pub fn overlay(r: &Remap, m: &Matcher) -> (Rows, usize) {
+    let mut kept = Remap { cls: IMap::default(), mem: IMap::default(), h: r.h.clone() };
+    let mut rest = Remap { cls: IMap::default(), mem: IMap::default(), h: Vec::new() };
+    for (&s, &x) in &r.cls {
+        if m.b.has(x) { kept.cls.insert(s, x) } else { rest.cls.insert(s, x) };
+    }
+    for (&sk, &xk) in &r.mem {
+        if fits(m, sk.2, xk) { kept.mem.insert(sk, xk) } else { rest.mem.insert(sk, xk) };
+    }
+    let n = kept.cls.len() + kept.mem.len();
+    let mut rows: Rows = kept.h.iter().map(|&(s, p)| (Row::h(s, p), 1.0)).collect();
+    rows.extend(kept.cls.iter().map(|(&s, &x)| (Row::c(s, x), 1.0)));
+    rows.extend(kept.mem.iter().map(|(&(so, k, sn, sd), &(xo, _, xn, xd))| (Row::m(k, [so, sn, sd, xo, xn, xd]), 1.0)));
+    rows.extend(compose(&rest, m));
+    (rows, n)
+}
+
 /// The X__Y remap straight from the match (declaring and alias owners).
 pub fn direct_rows(m: &Matcher) -> Rows {
     let cmap = |x: Sym| m.cm.get(&x).map(|v| v.0);
@@ -277,5 +304,73 @@ mod tests {
         let s = score(&items, 5, 0.5);
         assert_eq!((s.tp, s.fp, s.extra, s.truth), (1, 2, 1, 5));
         assert!((s.precision_vs_rows - 0.5).abs() < 1e-12);
+    }
+}
+
+#[cfg(test)]
+mod overlay_tests {
+    use super::*;
+    use crate::classfile::parse_class;
+    use crate::model::Model;
+    use crate::testutil::{class_bytes, ClassDef, Op};
+
+    fn s(x: String) -> &'static str {
+        Box::leak(x.into_boxed_str())
+    }
+
+    /// Twelve plain classes, a license class `dl`, and `j3` inheriting `out` from a JDK class.
+    fn build(patched: bool) -> Model {
+        let mut defs: Vec<ClassDef> = (0..12)
+            .map(|i| ClassDef { name: s(format!("c{}", i)), sup: "java/lang/Object", fields: vec![(s(format!("f{}", i)), "I")], methods: vec![(s(format!("m{}", i)), "()V", vec![Op::Ldc(s(format!("text {}", i)))])] })
+            .collect();
+        let mut fields = vec![("v33", "[B")];
+        if !patched {
+            fields.push(("TUp", "Ljava/security/PublicKey;"));
+        }
+        defs.push(ClassDef { name: "dl", sup: "java/lang/Object", fields, methods: vec![("x1", "()V", vec![Op::Ldc("license")])] });
+        defs.push(ClassDef { name: "j3", sup: "java/io/FilterOutputStream", fields: vec![("cnt", "I")], methods: vec![("w", "()V", vec![Op::Aload0, Op::Get("j3", "cnt", "I")])] });
+        let raw = defs.iter().map(|d| parse_class(&class_bytes(d), true).unwrap()).collect();
+        Model::from_classes(raw, "t", true)
+    }
+
+    #[test]
+    fn overlay_keeps_all_but_the_removed_member() {
+        let (a, b) = (build(false), build(true));
+        let quiet = |_: &str| {};
+        let m = Matcher::new(&a, &b, &quiet).run(4);
+        assert!(m.same, "a re-packed jar of the same build");
+        let mut r = Remap { cls: IMap::default(), mem: IMap::default(), h: Vec::new() };
+        let i = |x: &str| intern(x);
+        for n in 0..12 {
+            let (sc, c) = (i(&format!("s{}", n)), i(&format!("c{}", n)));
+            r.cls.insert(sc, c);
+            r.mem.insert((sc, b'F', i(&format!("g{}", n)), i("I")), (c, b'F', i(&format!("f{}", n)), i("I")));
+        }
+        r.cls.insert(i("sdl"), i("dl"));
+        r.cls.insert(i("sj3"), i("j3"));
+        r.mem.insert((i("sdl"), b'F', i("Gef"), i("[B")), (i("dl"), b'F', i("v33"), i("[B")));
+        r.mem.insert((i("sdl"), b'F', i("Hk"), i("Ljava/security/PublicKey;")), (i("dl"), b'F', i("TUp"), i("Ljava/security/PublicKey;")));
+        r.mem.insert((i("sj3"), b'F', i("out"), i("Ljava/io/OutputStream;")), (i("j3"), b'F', i("out"), i("Ljava/io/OutputStream;")));
+        let (rows, kept) = overlay(&r, &m);
+        let total = r.cls.len() + r.mem.len();
+        assert_eq!(kept, total - 1, "everything but dl.TUp fits as it is");
+        let lines: Vec<String> = rows.iter().map(|(row, _)| row.fields().iter().map(|x| x.as_str()).collect::<Vec<_>>().join(" ")).collect();
+        assert_eq!(rows.len(), total - 1, "{:?}", lines);
+        assert!(lines.contains(&"sj3 out Ljava/io/OutputStream; j3 out Ljava/io/OutputStream;".to_string()));
+        assert!(lines.contains(&"s7 g7 I c7 f7 I".to_string()));
+        assert!(!lines.iter().any(|l| l.contains("TUp")));
+    }
+
+    #[test]
+    fn different_builds_are_not_same() {
+        let a = build(false);
+        let quiet = |_: &str| {};
+        // half the classes renamed: not a re-packed jar
+        let raw = (0..12)
+            .map(|n| ClassDef { name: s(format!("{}{}", if n % 2 == 0 { "c" } else { "z" }, n)), sup: "java/lang/Object", fields: vec![(s(format!("f{}", n)), "I")], methods: vec![] })
+            .map(|d| parse_class(&class_bytes(&d), true).unwrap())
+            .collect();
+        let b = Model::from_classes(raw, "t", true);
+        assert!(!Matcher::new(&a, &b, &quiet).run(2).same);
     }
 }

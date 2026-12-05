@@ -403,6 +403,9 @@ impl<'r, 'm> ModResolver<'r, 'm> {
                 Some(d) => Decision::acc((kind, bowner, name, d), 1.0, "kept-name", "", None),
             };
         };
+        if let (Some(&((_, bk), _, "same-build")), Some(d)) = (m.mm.get(&ra), want_d) {
+            return Decision::acc((kind, bowner, bk.1, d), 1.0, "same-build", "", None); // a re-packed jar of the same build
+        }
         let (ao, ka) = ra;
         let xa = m.a.m(m.a.classes[&ao].members[&ka]);
         let Some(&(bo, _, _)) = m.cm.get(&ao) else { return Decision::gone("declaring class removed") };

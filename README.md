@@ -33,7 +33,7 @@ collide on case-insensitive file systems).
 ```
 automap build --maps <BML maps dir> --jar <installed bitwig.jar> --target <build key> --out <dir>
               [--mods <BML mods dir>]... [--source-jar <jar of the source build>]
-              [--source <build key>] [--confidence] [--quiet]
+              [--source <build key>] [--id <pack id>] [--confidence] [--quiet]
 ```
 
 - `--target`: build key of the installed jar, `<platform>-<version>`, e.g. `macos-6.1.8`.
@@ -52,6 +52,20 @@ automap build --maps <BML maps dir> --jar <installed bitwig.jar> --target <build
   of the source pack plus the source itself), `<out>/report.json`,
   `<out>/log.txt`. If an official pack for the target exists in `--maps`, the
   generated rows are scored against it (`score_vs_official`).
+- **Re-packed jar of a known build** (same version and revision as an official
+  build, different SHA, a few classes patched). When nearly every class of A
+  (>= 90%) is in the jar under its own name with all its members, the match
+  keeps every same-named class and member as itself first (`same-build`), and
+  the source pack's rows are laid over the jar instead of re-composed: a row
+  whose target class/member is in the jar as it is (same name and descriptor;
+  a member whose name the source build shares counts as a JDK/library member)
+  is copied verbatim, only the others go through the match, and a row it can't
+  carry is dropped alone (the mods using it are flagged). Needs no data beyond
+  the official pack and the user's jar. Blind spots: a patched method body with
+  the same signature, and members the pack never names.
+  `--source X --target X --id <pack id>` builds such an overlay of the official
+  pack X itself (the launcher's `<id>-local` pack); `report.json` `identical`
+  is true when the jar holds all of A unchanged.
 - Rows are written with confidence >= 0.5 (`--confidence` adds a 4th column).
   A mod reference is accepted only when it passes BML's offline checks and its
   evidence wins clearly (best >= 0.5 and margin >= 0.15, or the single

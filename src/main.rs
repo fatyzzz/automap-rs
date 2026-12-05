@@ -30,7 +30,9 @@ use util::{sha256_file, write_json, Log};
 const USAGE: &str = "usage:
   automap build --maps <BML maps dir> --jar <bitwig.jar> --target <build key> --out <dir>
                 [--mods <BML mods dir>]... [--source-jar <jar of the source build>] [--source <build key>]
-                [--confidence] [--quiet]
+                [--id <pack id>] [--confidence] [--quiet]
+                --source equal to --target: the jar is a re-packed jar of the source pack's build; the pack keeps the
+                source pack's remaps, with only what differs in the jar re-matched (report.json: identical when nothing does)
   automap chain --build <KEY> <JAR> [--build <KEY> <JAR>]... --out <dir>
                 [--maps <dir>] [--mods <dir>]... [--official <pack dir>]... [--branch KEY KEY...]... [--confidence]
 ";
@@ -282,7 +284,14 @@ fn cmd_build(a: &Args) -> Res {
     for s in srcs.into_iter().filter(|s| **s != target) {
         bl.push(known.get(s).cloned().ok_or(e1(format!("build {} not in the source pack's builds.json", s)))?);
     }
-    let mut entry = build_entry(&target, &y_sha);
+    let mut entry = if x_key == target {
+        // the same build: its own entry, naming this jar
+        let mut e = known.get(&x_key).cloned().ok_or(e1(format!("build {} not in the source pack's builds.json", x_key)))?;
+        e["bitwig_jar_sha256"] = json!(y_sha);
+        e
+    } else {
+        build_entry(&target, &y_sha)
+    };
     // BML 0.36.0-dev.17-fz.2+ also picks a pack by the jar's revision (a rebuilt jar of the same build)
     if let Some(r) = jar_revision(&jar) {
         entry["bitwig_revision"] = json!(r);
@@ -290,7 +299,11 @@ fn cmd_build(a: &Args) -> Res {
     bl.push(entry);
     let truth = packs.get(&target).map(|p| Pack::open(p).map(|p| p.remaps)).transpose().map_err(e1)?;
     let mods = mods::find_mods(&mods_dirs(a, vec![]));
-    let so = chain::step(&m, &x_key, &xp.remaps, &target, &y_sha, &out, &bl, truth.as_ref(), &mods, a.flag("confidence"), &log).map_err(e1)?;
+    let so = chain::step(&m, &x_key, &xp.remaps, &target, &y_sha, &out, &bl, truth.as_ref(), &mods, a.flag("confidence"), a.one.get("id").map(String::as_str), &log).map_err(e1)?;
+    // every class and root member of A kept as it is: the source pack fits the jar unchanged
+    let identical = ma.classes.iter().all(|(c, cl)| {
+        m.cm.get(c).is_some_and(|v| v.0 == *c) && cl.members.keys().all(|k| m.mm.get(&(*c, *k)).is_some_and(|v| v.0 == (*c, *k)))
+    });
 
     // report: per mod accepted/flagged refs; mods this pack cannot serve
     let served: Vec<&str> = so.mods.iter().map(|r| r.id.as_str()).collect();
@@ -314,7 +327,7 @@ fn cmd_build(a: &Args) -> Res {
         "target": target, "source": x_key, "source_model": if src_jar.is_some() { "jar" } else { "pack" },
         "pack": pack_dir, "jar_sha256": y_sha,
         "matched": {"classes": m.cm.len(), "classes_source": ma.classes.len(), "classes_target": mb.classes.len(), "members": m.mm.len()},
-        "rows": rows,
+        "rows": rows, "identical": identical,
         "coverage": {"mods_checked": so.mods.len(), "mods_complete": full, "refs_accepted": acc, "refs_flagged": fl,
                      "accepted_pct": if acc + fl > 0 { (1000.0 * acc as f64 / (acc + fl) as f64).round() / 10.0 } else { 100.0 }},
         "mods": so.mods.iter().map(|r| r.json(true)).collect::<Vec<_>>(),
