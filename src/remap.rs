@@ -138,9 +138,11 @@ pub fn compose(r: &Remap, m: &Matcher) -> Rows {
 
 /// A member row's target (named `sn` in the source build) is in B as it is.
 pub fn fits(m: &Matcher, sn: Sym, x: MemKey) -> bool {
-    // a name the source build shares is not obfuscated: a JDK/library member (equals, out, run) the class still inherits
+    // a name the source build shares is not obfuscated: a JDK/library member (equals, out, run) the class still inherits,
+    // from Object or a library parent; a member of B's own that is gone stays gone
     // shortcut: trusts that B still extends the same library class, Doctor's PREPARE run catches it if not
-    (sn == x.2 && m.b.has(x.0)) || m.b_has_member(x.0, &(x.1, x.2, x.3))
+    const OBJECT: [&str; 9] = ["equals", "hashCode", "toString", "getClass", "clone", "finalize", "notify", "notifyAll", "wait"];
+    m.b_has_member(x.0, &(x.1, x.2, x.3)) || (sn == x.2 && m.b.has(x.0) && (OBJECT.contains(&x.2.as_str()) || m.b_lib_parent(x.0)))
 }
 
 /// Human remap S->A laid over a re-packed jar B of A's build: every row whose target is in B as it is (class, or member
@@ -359,6 +361,9 @@ mod overlay_tests {
         assert!(lines.contains(&"sj3 out Ljava/io/OutputStream; j3 out Ljava/io/OutputStream;".to_string()));
         assert!(lines.contains(&"s7 g7 I c7 f7 I".to_string()));
         assert!(!lines.iter().any(|l| l.contains("TUp")));
+        // a readable name alone keeps a row only for an inherited member: dl's own removed TUp does not fit
+        assert!(!fits(&m, i("TUp"), (i("dl"), b'F', i("TUp"), i("Ljava/security/PublicKey;"))));
+        assert!(fits(&m, i("hashCode"), (i("dl"), b'M', i("hashCode"), i("()I"))));
     }
 
     #[test]

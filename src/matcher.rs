@@ -276,8 +276,13 @@ impl<'m> Matcher<'m> {
         let b = self.b;
         b.has(n)
             && (b.resolve(n, *k).is_some()
-                || (real_member_name(k.1.as_str())
-                    && std::iter::once(n).chain(b.ancestors(n).iter().copied()).any(|c| b.classes[&c].parents.iter().any(|p| p.as_str() != "java/lang/Object" && !b.has(*p)))))
+                || (real_member_name(k.1.as_str()) && self.b_lib_parent(n)))
+    }
+
+    /// Class n of B (or an ancestor) extends or implements a class outside B other than Object: a JDK/library type.
+    pub fn b_lib_parent(&self, n: Sym) -> bool {
+        let b = self.b;
+        std::iter::once(n).chain(b.ancestors(n).iter().copied()).any(|c| b.classes[&c].parents.iter().any(|p| p.as_str() != "java/lang/Object" && !b.has(*p)))
     }
 
     /// The same build (a re-packed or patched jar of it): when nearly every class of A is in B under its own name with
