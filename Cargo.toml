@@ -1,4 +1,6 @@
 [package]
+license = "MIT"
+repository = "https://github.com/fatyzzz/automap-rs"
 name = "automap"
 version = "0.1.0"
 edition = "2021"

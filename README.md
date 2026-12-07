@@ -1,8 +1,8 @@
 # automap-rs
 
-Rust port of `../automap` (the Python BML map-pack generator). Same algorithm,
+Rust port of automap (the Python BML map-pack generator). Same algorithm,
 same thresholds, same output format; one static binary, about 15x faster.
-Read `../automap/README.md` for how the matching, the chain and the verifying
+The Python original lives in the fatyzzz-tools repository (`automap/README.md`); it explains how the matching, the chain and the verifying
 mod resolver work. This file covers what differs: building, the commands, and
 how the port was checked.
 
