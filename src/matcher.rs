@@ -807,6 +807,202 @@ impl<'m> Matcher<'m> {
         (n, m)
     }
 
+    /// A weak class match (below the pack's 0.5 cut) that a confident child pair confirms: the child's parent on
+    /// each side is that pair, and no confident child disagrees. Raises it (and its members, in proportion) to 0.6.
+    /// Typical case: an abstract base matched only by similarity whose concrete subclass is matched later.
+    fn corroborate(&mut self) -> usize {
+        const WEAK: f64 = 0.5;
+        const RAISED: f64 = 0.6;
+        let (a, b) = (self.a, self.b);
+        let mut total = 0;
+        loop {
+            // (support, conflict) per weak A class, from confident matched children
+            let mut ev: FxMap<Sym, (u32, u32)> = FxMap::default();
+            for (&c, &(d, conf, _)) in &self.cm {
+                if conf < WEAK {
+                    continue;
+                }
+                let (pc, pd) = (&a.classes[&c].parents, &b.classes[&d].parents);
+                for &x in pc {
+                    if let Some(&(y, xc, _)) = self.cm.get(&x) {
+                        if xc < WEAK {
+                            let e = ev.entry(x).or_default();
+                            if pd.contains(&y) { e.0 += 1 } else { e.1 += 1 }
+                        }
+                    }
+                }
+                for &y in pd {
+                    if let Some(&x) = self.rcm.get(&y) {
+                        if self.cm[&x].1 < WEAK && !pc.contains(&x) {
+                            ev.entry(x).or_default().1 += 1;
+                        }
+                    }
+                }
+            }
+            // and its own matched parents must sit among the B class's parents
+            let fits = |x: &Sym| {
+                let pb = &b.classes[&self.cm[x].0].parents;
+                a.classes[x].parents.iter().all(|p| self.cm.get(p).is_none_or(|q| pb.contains(&q.0)))
+            };
+            let up: Vec<Sym> = ev.iter().filter(|(x, &(s, k))| s > 0 && k == 0 && fits(x)).map(|(x, _)| *x).collect();
+            if up.is_empty() {
+                return total;
+            }
+            let mut f: FxMap<Sym, f64> = FxMap::default();
+            for x in up {
+                let e = self.cm.get_mut(&x).unwrap();
+                f.insert(x, RAISED / e.1.max(1e-6));
+                e.1 = RAISED;
+            }
+            total += f.len();
+            for (k, v) in self.mm.iter_mut() {
+                if let Some(f) = f.get(&k.0) {
+                    v.1 = (v.1 * f).min(1.0);
+                }
+            }
+        }
+    }
+
+    /// Same-signature members of a matched class pair told apart by their matched neighbours: a callee, accessed
+    /// field or caller that only x references among x's unmatched (or weak) siblings, whose counterpart only y
+    /// references among y's. x and y must agree on every such unique neighbour, code similarity must not prefer
+    /// another sibling, and a single neighbour is not enough among more than 16 siblings. Repeated to a fixpoint,
+    /// so a match carries along call chains (setter -> final helper -> protected impl). Replaces weak (below-cut)
+    /// matches. Typical case: generated int setters of one class, alike but for the field and the next call.
+    fn by_neighbours(&mut self) -> usize {
+        const WEAK: f64 = 0.5;
+        let (a, b) = (self.a, self.b);
+        // callers of each root member (calls and field accesses, resolved), per side
+        let users = |mdl: &Model| {
+            let mut u: FxMap<MRef, Vec<MRef>> = FxMap::default();
+            for (o, c) in &mdl.classes {
+                for (k, &i) in &c.members {
+                    let x = mdl.m(i);
+                    let refs = x.calls.iter().map(|&r| (b'M', r)).chain(x.fields.iter().map(|&(_, r)| (b'F', r)));
+                    for (kind, (ro, rn, rd)) in refs {
+                        if let Some(r) = mdl.has(ro).then(|| mdl.resolve(ro, (kind, rn, rd))).flatten() {
+                            u.entry(r).or_default().push((*o, *k));
+                        }
+                    }
+                }
+            }
+            u
+        };
+        let us = [users(a), users(b)];
+        let mut total = 0;
+        loop {
+            // neighbours of (o, k) on `side`, as confidently matched A members tagged 0 callee / 1 caller
+            let nb = |s: &Self, side: usize, o: Sym, k: Key| -> FxSet<(u8, MRef)> {
+                let mdl = s.mdl(side);
+                let conf_a = |r: MRef| -> Option<MRef> {
+                    let r = if side == 0 { r } else { *s.rmm.get(&r)? };
+                    let e = s.mm.get(&r)?;
+                    // a pick among same-shape siblings (code similarity, guesses) is no anchor: its errors would spread
+                    (e.1 >= WEAK && !matches!(e.2, "code" | "guess" | "loose" | "kept-name")).then_some(r)
+                };
+                let mut v = FxSet::default();
+                let x = mdl.m(mdl.classes[&o].members[&k]);
+                let refs = x.calls.iter().map(|&r| (b'M', r)).chain(x.fields.iter().map(|&(_, r)| (b'F', r)));
+                for (kind, (ro, rn, rd)) in refs {
+                    if let Some(r) = mdl.has(ro).then(|| mdl.resolve(ro, (kind, rn, rd))).flatten().and_then(conf_a) {
+                        v.insert((0, r));
+                    }
+                }
+                for &r in us[side].get(&(o, k)).map_or(&[][..], |v| &v[..]) {
+                    if let Some(r) = conf_a(r) {
+                        v.insert((1, r));
+                    }
+                }
+                v
+            };
+            let mut found: Vec<(Sym, Key, Sym, Key, f64)> = Vec::new();
+            for (&ao, &(bo, cconf, _)) in &self.cm {
+                if cconf < WEAK {
+                    continue;
+                }
+                let open_a = |k: &Key| self.mm.get(&(ao, *k)).is_none_or(|v| v.1 < WEAK);
+                let open_b = |k: &Key| self.rmm.get(&(bo, *k)).is_none_or(|r| self.mm[r].1 < WEAK);
+                let mut ga: IMap<u64, (Vec<Key>, Vec<Key>)> = IMap::default();
+                for (k, &i) in &a.classes[&ao].members {
+                    if open_a(k) && !k.1.as_str().starts_with('<') {
+                        ga.entry(self.sig(0, a.m(i)).0).or_default().0.push(*k);
+                    }
+                }
+                if ga.is_empty() {
+                    continue;
+                }
+                for (k, &i) in &b.classes[&bo].members {
+                    if open_b(k) && !k.1.as_str().starts_with('<') {
+                        if let Some(g) = ga.get_mut(&self.sig(1, b.m(i)).0) {
+                            g.1.push(*k);
+                        }
+                    }
+                }
+                for (la, lb) in ga.values() {
+                    if la.is_empty() || lb.is_empty() {
+                        continue;
+                    }
+                    let na: Vec<_> = la.iter().map(|&k| nb(self, 0, ao, k)).collect();
+                    let nbb: Vec<_> = lb.iter().map(|&k| nb(self, 1, bo, k)).collect();
+                    // neighbour -> the one member referencing it (None: several)
+                    let only = |ns: &[FxSet<(u8, MRef)>]| {
+                        let mut m: FxMap<(u8, MRef), Option<usize>> = FxMap::default();
+                        for (i, s) in ns.iter().enumerate() {
+                            for r in s {
+                                m.entry(*r).and_modify(|e| *e = None).or_insert(Some(i));
+                            }
+                        }
+                        m
+                    };
+                    let (oa, ob) = (only(&na), only(&nbb));
+                    // i -> j -> number of unique neighbours they share
+                    let (mut fa, mut fb): (FxMap<usize, FxMap<usize, u32>>, FxMap<usize, FxSet<usize>>) = Default::default();
+                    for (r, i) in &oa {
+                        if let (Some(i), Some(Some(j))) = (i, ob.get(r)) {
+                            *fa.entry(*i).or_default().entry(*j).or_default() += 1;
+                            fb.entry(*j).or_default().insert(*i);
+                        }
+                    }
+                    for (i, js) in &fa {
+                        let (&j, &cnt) = js.iter().next().unwrap();
+                        // one neighbour among many siblings: a wrong anchor would start a chain of wrong picks
+                        if js.len() > 1 || fb[&j].len() > 1 || (cnt == 1 && la.len().max(lb.len()) > 16) {
+                            continue;
+                        }
+                        // and (methods) code similarity must not prefer another sibling (same-shape setters tie there)
+                        let sim = |x: Key, y: Key| self.root_sim(ao, x, bo, y);
+                        if la[*i].0 == b'F' || {
+                            let s = sim(la[*i], lb[j]);
+                            lb.iter().filter(|&&y| y != lb[j]).all(|&y| sim(la[*i], y) < s)
+                                && la.iter().filter(|&&x| x != la[*i]).all(|&x| sim(x, lb[j]) < s)
+                        } {
+                            found.push((ao, la[*i], bo, lb[j], cconf));
+                        }
+                    }
+                }
+            }
+            found.sort_by(|p, q| (p.0, p.1).cmp(&(q.0, q.1)));
+            let mut n = 0;
+            for (ao, x, bo, y, cconf) in found {
+                for (o, k) in [self.mm.get(&(ao, x)).map(|v| v.0), Some((bo, y))].into_iter().flatten() {
+                    if let Some(r) = self.rmm.get(&(o, k)).copied() {
+                        if self.mm[&r].1 >= WEAK {
+                            continue; // already taken this pass
+                        }
+                        self.mm.swap_remove(&r);
+                        self.rmm.remove(&(o, k));
+                    }
+                }
+                // at least WEAK, so it is final: a pair left below the cut would be found again
+                n += self.add_member(ao, x, bo, y, (cconf * 0.9).max(WEAK), "neighbours") as usize;
+            }
+            if n == 0 {
+                return total;
+            }
+            total += n;
+        }
+    }
+
     fn similarity_round(&mut self, min_score: f64, max_df: u32) -> usize {
         let fb = self.unmatched_feats(1);
         let fa = self.unmatched_feats(0);
@@ -996,8 +1192,10 @@ impl<'m> Matcher<'m> {
                 break;
             }
         }
+        let h = self.corroborate();
         let f = self.member_round(true);
-        (self.log)(&format!("final members: {}", f));
+        let nbm = if self.code { self.by_neighbours() } else { 0 };
+        (self.log)(&format!("hierarchy-confirmed classes: {}, final members: {}, by neighbours: {}", h, f, nbm));
         self
     }
 }
@@ -1060,6 +1258,63 @@ mod tests {
         assert!(Matcher::new(&a, &b, &quiet).run(12).same);
         b.label = "windows-6.2".into();
         assert!(!Matcher::new(&a, &b, &quiet).run(12).same);
+    }
+    #[test]
+    fn child_confirms_weak_parent() {
+        let mk = |base: &'static str, kid: &'static str, other: &'static str, other_sup: &'static str| {
+            let c = |name, sup| ClassDef { name, sup, fields: vec![], methods: vec![] };
+            let defs = [c(base, "java/lang/Object"), c(kid, base), c(other, other_sup)];
+            Model::from_classes(defs.iter().map(|d| parse_class(&class_bytes(d), true).unwrap()).collect(), "t", true)
+        };
+        let quiet = |_: &str| {};
+        let run = |b: &Model| {
+            let a = mk("ba", "ki", "ot", "java/lang/Object");
+            let mut m = Matcher::new(&a, b, &quiet);
+            m.add_class(intern("ba"), intern("BA"), 0.4, "similar");
+            m.add_class(intern("ki"), intern("KI"), 0.9, "vote");
+            m.add_class(intern("ot"), intern("OT"), 0.9, "vote");
+            m.corroborate();
+            m.cm[&intern("ba")].1
+        };
+        assert_eq!(run(&mk("BA", "KI", "OT", "java/lang/Object")), 0.6);
+        // a confident B child of BA whose A side does not extend ba: left weak
+        assert_eq!(run(&mk("BA", "KI", "OT", "BA")), 0.4);
+    }
+    #[test]
+    fn neighbours_split_same_shape_chain() {
+        // per field: a public setter calls its own impl, which reads the field; all setters share "(I)V"
+        let mk = |c: &'static str, n: &dyn Fn(&'static str) -> &'static str| {
+            let set = |s, i, f| (n(s), "(I)V", vec![Op::Aload0, Op::Call(c, n(i), "(I)V")]);
+            let imp = |i, f| (n(i), "(I)V", vec![Op::Aload0, Op::Get(c, n(f), "I")]);
+            let d = ClassDef {
+                name: c,
+                sup: "java/lang/Object",
+                fields: vec![(n("fa"), "I"), (n("fb"), "I")],
+                methods: vec![set("sa", "ia", "fa"), set("sb", "ib", "fb"), imp("ia", "fa"), imp("ib", "fb")],
+            };
+            Model::from_classes(vec![parse_class(&class_bytes(&d), true).unwrap()], "t", true)
+        };
+        let a = mk("aa", &|s| s);
+        let b = mk("bb", &|s| match s {
+            "sa" => "zq", "sb" => "zw", "ia" => "zr", "ib" => "zt", "fa" => "zy", "fb" => "zu", x => x,
+        });
+        let quiet = |_: &str| {};
+        let mut m = Matcher::new(&a, &b, &quiet);
+        let (f, mt) = (|n: &str| (b'F', intern(n), intern("I")), |n: &str| (b'M', intern(n), intern("(I)V")));
+        let (aa, bb) = (intern("aa"), intern("bb"));
+        m.add_class(aa, bb, 0.6, "vote");
+        m.add_member(aa, f("fa"), bb, f("zy"), 0.6, "callvote");
+        m.add_member(aa, f("fb"), bb, f("zu"), 0.6, "callvote");
+        m.add_member(aa, mt("ia"), bb, mt("zt"), 0.3, "code"); // a weak wrong pick gets replaced
+        assert_eq!(m.by_neighbours(), 4);
+        let got = |n: &str| m.mm[&(aa, mt(n))].0 .1 .1.as_str();
+        assert_eq!([got("ia"), got("ib"), got("sa"), got("sb")], ["zr", "zt", "zq", "zw"]);
+        // a code-similarity pick is no anchor: nothing to split by
+        let mut m = Matcher::new(&a, &b, &quiet);
+        m.add_class(aa, bb, 0.6, "vote");
+        m.add_member(aa, f("fa"), bb, f("zy"), 0.6, "code");
+        m.add_member(aa, f("fb"), bb, f("zu"), 0.6, "code");
+        assert_eq!(m.by_neighbours(), 0);
     }
     #[test]
     fn arity_counts() {
