@@ -879,6 +879,9 @@ impl<'m> Matcher<'m> {
             let (s, b) = sc[0];
             let second = sc.get(1).map_or(0.0, |x| x.0);
             let cb = &cand_of_b[&b];
+            if std::env::var("AUTOMAP_DEBUG_CLS").is_ok_and(|v| v.split(',').any(|x| x == a.as_str())) {
+                eprintln!("sim {} top {:?} b-side {:?}", a.as_str(), sc.iter().take(3).map(|x| (x.0, fb[x.1 as usize].0.as_str())).collect::<Vec<_>>(), cb.iter().take(3).map(|x| (x.0, x.1.as_str())).collect::<Vec<_>>());
+            }
             if cb[0].1 != a || s < min_score {
                 continue;
             }
@@ -888,6 +891,56 @@ impl<'m> Matcher<'m> {
                 continue;
             }
             n += self.add_class(a, fb[b as usize].0, (s * (0.5 + margin)).min(0.9), "similar") as usize;
+        }
+        n
+    }
+
+    /// Unmatched enums with nearly the same constant names (their <clinit> strings): an enum that gained or lost a
+    /// constant changes too much for the feature match. Mutual best, Jaccard >= 0.6, 0.2 ahead of the runner-up.
+    fn enum_round(&mut self) -> usize {
+        let enums = |side: usize| -> Vec<(Sym, FxSet<Sym>)> {
+            let mdl = self.mdl(side);
+            mdl.classes
+                .values()
+                .filter(|c| if side == 0 { !self.cm.contains_key(&c.name) } else { !self.rcm.contains_key(&c.name) })
+                .filter(|c| c.parents.iter().any(|p| p.as_str() == "java/lang/Enum"))
+                // short strings are mostly obfuscated names
+                .map(|c| (c.name, c.strings.iter().copied().filter(|s| s.as_str().len() >= 4).collect::<FxSet<Sym>>()))
+                .filter(|(_, s)| s.len() >= 3)
+                .collect()
+        };
+        let (ea, eb) = (enums(0), enums(1));
+        let jac = |x: &FxSet<Sym>, y: &FxSet<Sym>| {
+            let i = x.iter().filter(|s| y.contains(s)).count();
+            i as f64 / (x.len() + y.len() - i) as f64
+        };
+        // best and runner-up for each side
+        let top = |from: &[(Sym, FxSet<Sym>)], to: &[(Sym, FxSet<Sym>)]| -> FxMap<Sym, (f64, Sym, f64)> {
+            from.iter()
+                .filter_map(|(n, s)| {
+                    let (mut b, mut bn, mut sec) = (0.0, None, 0.0);
+                    for (m, t) in to {
+                        let j = jac(s, t);
+                        if j > b {
+                            sec = b;
+                            b = j;
+                            bn = Some(*m);
+                        } else if j > sec {
+                            sec = j;
+                        }
+                    }
+                    bn.map(|m| (*n, (b, m, sec)))
+                })
+                .collect()
+        };
+        let (ta, tb) = (top(&ea, &eb), top(&eb, &ea));
+        let mut n = 0;
+        for (a, _) in &ea {
+            let Some(&(j, b, sec)) = ta.get(a) else { continue };
+            let Some(&(_, back, sec_b)) = tb.get(&b) else { continue };
+            if back == *a && j >= 0.6 && j - sec.max(sec_b) >= 0.2 {
+                n += self.add_class(*a, b, j.min(0.9), "enum-names") as usize;
+            }
         }
         n
     }
@@ -910,7 +963,7 @@ impl<'m> Matcher<'m> {
             }
             let mem = self.member_round(false);
             let (pc, pm) = self.propagate();
-            let s = if e == 0 && pc == 0 { self.similarity_round(0.5, 64) } else { 0 };
+            let s = if e == 0 && pc == 0 { self.similarity_round(0.5, 64) + self.enum_round() } else { 0 };
             (self.log)(&format!(
                 "round {}: exact {}, members {}, vote classes {}, vote members {}, similar {} -> {} classes, {} members",
                 r,

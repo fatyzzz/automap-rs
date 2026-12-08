@@ -300,8 +300,11 @@ impl Model {
 
     fn set_roots(&mut self, decl: &[(Sym, Vec<MemId>)]) {
         self.compute_ancestors();
-        let keys: FxMap<Sym, FxSet<Key>> =
-            decl.iter().map(|(o, ms)| (*o, ms.iter().map(|&i| self.m(i).key()).collect())).collect();
+        // private members are not inherited: a same-named member below one is a new root
+        let keys: FxMap<Sym, FxSet<Key>> = decl
+            .iter()
+            .map(|(o, ms)| (*o, ms.iter().filter(|&&i| self.m(i).access.is_none_or(|a| a & 0x0002 == 0)).map(|&i| self.m(i).key()).collect()))
+            .collect();
         let roots: Vec<Vec<(Key, MemId)>> = decl
             .par_iter()
             .map(|(o, ms)| {

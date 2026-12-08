@@ -103,6 +103,7 @@ pub struct ModResolver<'r, 'm> {
     ca: Index,
     cb: Index,
     decls: [FxMap<(Sym, Key), MemId>; 2],
+    b_overrides: FxMap<Sym, Vec<Key>>, // B class -> keys it declares as overrides (sorted)
 }
 
 impl<'r, 'm> ModResolver<'r, 'm> {
@@ -116,7 +117,14 @@ impl<'r, 'm> ModResolver<'r, 'm> {
                 }
             }
         }
-        ModResolver { m, ca, cb, decls }
+        let mut b_overrides: FxMap<Sym, Vec<Key>> = FxMap::default();
+        for (c, k) in decls[1].keys() {
+            if !k.1.as_str().starts_with('<') {
+                b_overrides.entry(*c).or_default().push(*k);
+            }
+        }
+        b_overrides.values_mut().for_each(|v| v.sort());
+        ModResolver { m, ca, cb, decls, b_overrides }
     }
 
     // ---- fingerprints ------------------------------------------------------
@@ -231,13 +239,16 @@ impl<'r, 'm> ModResolver<'r, 'm> {
     fn score(&self, ao: Sym, ka: Key, bo: Sym, kb: Key, votes: Option<&FxMap<Key, u32>>) -> (f64, Option<f64>) {
         let m = self.m;
         let xa = m.a.m(m.a.classes[&ao].members[&ka]);
-        let xb = m.b.m(m.b.classes[&bo].members[&kb]);
+        let (root, xb) = self.b_decl(bo, kb);
+        let bo = root;
         let mut parts: Vec<(f64, f64)> = Vec::with_capacity(5);
         let mut body = None;
         if ka.0 == b'M' && m.code {
             let ov = self.override_sim(ao, ka, bo, kb);
             if xa.ninsn > 0 || xb.ninsn > 0 || ov.is_some() {
-                let s = m.root_sim(ao, ka, bo, kb);
+                // an override in the class itself (root in an ancestor): compare its own body
+                let own = m.b.classes[&bo].members.get(&kb).is_none_or(|&i| !std::ptr::eq(xb, m.b.m(i))) && xa.ninsn > 0 && xb.ninsn > 0;
+                let s = if own { m.code_sim(xa, xb) } else { m.root_sim(ao, ka, bo, kb) };
                 body = Some(s);
                 parts.push((0.6, s));
             }
@@ -299,7 +310,20 @@ impl<'r, 'm> ModResolver<'r, 'm> {
                 return b.m(i);
             }
         }
-        b.m(b.classes[&root].members[&k])
+        match b.classes[&root].members.get(&k) {
+            Some(&i) => b.m(i),
+            None => self.b_decl(root, k).1,
+        }
+    }
+
+    /// Member k as declared in B class c: its root class and the declaration in c
+    /// (an override when the root is an ancestor).
+    fn b_decl(&self, c: Sym, k: Key) -> (Sym, &'m Member) {
+        let b = self.m.b;
+        match b.classes[&c].members.get(&k) {
+            Some(&i) => (c, b.m(i)),
+            None => (b.resolve(c, k).map_or(c, |r| r.0), b.m(self.decls[1][&(c, k)])),
+        }
     }
 
     // ---- resolution --------------------------------------------------------
@@ -411,19 +435,24 @@ impl<'r, 'm> ModResolver<'r, 'm> {
         let Some(&(bo, _, _)) = m.cm.get(&ao) else { return Decision::gone("declaring class removed") };
         let cb = &m.b.classes[&bo];
         let ctor = ka.1.as_str().starts_with('<');
-        let cands: Vec<Key> = cb
+        let mut cands: Vec<Key> = cb
             .members
             .keys()
             .filter(|k| k.0 == kind && if ctor { k.1 == ka.1 } else { !k.1.as_str().starts_with('<') })
             .copied()
             .collect();
+        // a member that became an override in B (its root moved to a new ancestor)
+        if !ctor {
+            let ov = self.b_overrides.get(&bo).into_iter().flatten();
+            cands.extend(ov.filter(|k| k.0 == kind && m.b.resolve(bo, **k).is_some_and(|r| !m.rmm.contains_key(&r))));
+        }
         if cands.is_empty() {
             return Decision::gone(format!("member removed (class has no {} left)", if kind == b'F' { "fields" } else { "methods" }));
         }
         let mut why: FxMap<Key, &'static str> = FxMap::default();
         let mut passing: Vec<Key> = Vec::new();
         for &k in &cands {
-            let mut w = Self::hard_ok(xa, m.b.m(cb.members[&k]), want_d);
+            let mut w = Self::hard_ok(xa, self.b_decl(bo, k).1, want_d);
             if w.is_none() && kind == b'M' {
                 for (_, dec) in inners {
                     let Some(dec) = dec.as_ref().filter(|d| d.accept) else { continue };
@@ -463,10 +492,36 @@ impl<'r, 'm> ModResolver<'r, 'm> {
                 }
             }
         }
+        if std::env::var_os("AUTOMAP_DEBUG").is_some() {
+            let ca = self.ca.get(&ra).map_or(0, |v| v.len());
+            eprintln!("    cands {:?}", cands.iter().filter(|k| k.2 == ka.2).map(|k| k.1).collect::<Vec<_>>());
+            for k in self.b_overrides.get(&bo).into_iter().flatten().filter(|k| k.2 == ka.2) {
+                let r = m.b.resolve(bo, *k);
+                eprintln!("    ov {} root {:?} rmm {:?}", k.1, r.map(|r| r.0), r.and_then(|r| m.rmm.get(&r)).map(|x| format!("{:?}", x)));
+            }
+            eprintln!("    debug [{}] {}.{}{} -> {} callers_a={} pred={:?} rejected={:?} inners={:?}", owner, ao, ka.1, ka.2, bo, ca, p.map(|x| (x.0 .1 .1, x.1, x.2)), why.iter().map(|(k, w)| format!("{}{}:{}", k.1, k.2, w)).collect::<Vec<_>>(), inners.iter().map(|(r, d)| (r.1, r.2, d.as_ref().map(|d| (d.accept, d.pred.map(|p| (p.1, p.2)))))).collect::<Vec<_>>());
+            for ((s, b), k) in &scored {
+                eprintln!("      {}{} score {:.2} body {:?} caller {:?}", k.1, k.2, s, b, self.caller_sim(ra, (bo, *k)));
+            }
+        }
         if let Some(&((best, body), k)) = scored.first() {
-            let second = scored.get(1).map_or(0.0, |x| x.0 .0);
+            // a runner-up the class match already gave to another A member is no rival
+            let rival = |x: &&((f64, Option<f64>), Key)| m.rmm.get(&(bo, x.1)).is_none_or(|o| *o == ra);
+            let second = scored.iter().skip(1).filter(rival).map(|x| x.0 .0).next().unwrap_or(0.0);
             if (best >= 0.5 && best - second >= 0.15) || (scored.len() == 1 && best >= 0.35) {
                 return Decision::acc(pred(k), 0.9, "verified", format!("{:.2} vs {:.2}", best, second), body);
+            }
+            // an exact tie: members keep their declaration order, so with as many same-descriptor members on both
+            // sides the one at the same position wins
+            if best >= 0.5 && best - second < 0.005 {
+                let same_d = |c: &crate::model::Cls, d: Sym| c.members.keys().filter(|x| x.0 == kind && x.2 == d).copied().collect::<Vec<Key>>();
+                let (la, lb) = (same_d(&m.a.classes[&ao], ka.2), same_d(cb, k.2));
+                let tied: Vec<Key> = scored.iter().filter(|x| best - x.0 .0 < 0.005).map(|x| x.1).collect();
+                if la.len() == lb.len() && tied.iter().all(|t| t.2 == k.2) {
+                    if let Some(&t) = la.iter().position(|x| *x == ka).and_then(|i| lb.get(i)).filter(|t| tied.contains(t)) {
+                        return Decision::acc(pred(t), 0.8, "verified+order", format!("{:.2} tie", best), body);
+                    }
+                }
             }
             if scored.len() == 1 {
                 return Decision::flag(Some(pred(k)), best, format!("body changed (only candidate, similarity {:.2})", best), body);

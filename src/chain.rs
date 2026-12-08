@@ -409,6 +409,15 @@ pub fn check_mods(m: &Matcher, x_key: &str, y_key: &str, x_remaps: &BTreeMap<Str
                 continue;
             };
             let pred = d.pred.unwrap_or(*r);
+            // never accept a member the target jar does not have
+            if d.accept && pred.0 != b'C' && m.b.has(pred.1) && m.b.resolve(pred.1, (pred.0, pred.2, pred.3)).is_none() {
+                rep.inc("flagged");
+                rep.flags.push((ref_str(r), format!("target member missing ({})", ref_str(&pred))));
+                if let Some(e) = rows.get_mut(&key) {
+                    *e = None;
+                }
+                continue;
+            }
             if d.accept {
                 rep.inc("accepted");
                 let new = row_of(r, &pred);
@@ -422,7 +431,7 @@ pub fn check_mods(m: &Matcher, x_key: &str, y_key: &str, x_remaps: &BTreeMap<Str
                             let ok = if r.0 == b'C' { t.1 == pred.1 } else { t.1 == pred.1 && t.2 == pred.2 && t.3 == pred.3 };
                             rep.inc(if ok { "ok" } else { "wrong" });
                             if !ok && rep.flags.len() < 40 {
-                                rep.flags.push((ref_str(r), format!("WRONG vs official: got {}, official {}", ref_str(&pred), ref_str(&t))));
+                                rep.flags.push((ref_str(r), format!("WRONG vs official: got {}, official {} (how {})", ref_str(&pred), ref_str(&t), d.how)));
                             }
                         }
                     }
@@ -557,7 +566,7 @@ pub fn run(builds: &[(String, PathBuf)], start_pack: &Path, out_dir: &Path, offi
     }
     let mut report: Vec<Value> = Vec::new();
     let mut models: BTreeMap<String, Arc<Model>> = BTreeMap::new();
-    let quiet = |_: &str| {};
+    let quiet = |s: &str| if std::env::var_os("AUTOMAP_DEBUG").is_some() { eprintln!("  {}", s) };
     for (pi, (x, y)) in pairs.iter().enumerate() {
         models.retain(|k, _| k == x || k == y);
         let need: Vec<&String> = [x, y].into_iter().filter(|k| !models.contains_key(*k)).collect();
@@ -574,7 +583,7 @@ pub fn run(builds: &[(String, PathBuf)], start_pack: &Path, out_dir: &Path, offi
         }
         let t0 = std::time::Instant::now();
         let (ma, mb) = (models[x].clone(), models[y].clone());
-        let m = Matcher::new(&ma, &mb, &quiet).run(12);
+        let m = Matcher::new(&ma, &mb, &quiet).run(100);
         log.say(&format!(
             "== {} -> {}: matched {}/{} classes, {} members in {:.1}s",
             x,
