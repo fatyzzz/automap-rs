@@ -115,6 +115,11 @@ pub fn translate_desc(desc: Sym, cmap: &impl Fn(Sym) -> Option<Sym>, known: &imp
     Some(if changed { intern(&out) } else { desc })
 }
 
+/// The matched B member's own descriptor when it only narrows the translated return type (covariant), else `td`.
+fn b_member_desc(m: &Matcher, td: Sym, bd: Sym) -> Sym {
+    if td != bd && crate::modres::covariant(m.b, bd.as_str(), td.as_str()) { bd } else { td }
+}
+
 /// Rows of human remap S->A pushed through match A->B: an S->B remap.
 /// H rows are copied (they describe S).
 pub fn compose(r: &Remap, m: &Matcher) -> Rows {
@@ -131,6 +136,7 @@ pub fn compose(r: &Remap, m: &Matcher) -> Rows {
         let Some(&(yo, oc, _)) = m.cm.get(&xo) else { continue };
         let Some(&((_, bk), c, _)) = m.mm.get(&ro) else { continue };
         let Some(td) = translate_desc(xd, &cmap, &known) else { continue };
+        let td = b_member_desc(m, td, bk.2);
         rows.push((Row::m(k, [so, sn, sd, yo, bk.1, td]), c.min(oc)));
     }
     rows
@@ -183,6 +189,7 @@ pub fn direct_rows(m: &Matcher) -> Rows {
     }
     for (&(ro, k), &((_, bk), c, _)) in &m.mm {
         let Some(td) = translate_desc(k.2, &cmap, &known) else { continue };
+        let td = b_member_desc(m, td, bk.2);
         let mut owners = vec![ro];
         if let Some(v) = m.a.mentions.get(&(ro, k)) {
             let mut v = v.clone();

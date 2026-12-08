@@ -290,6 +290,11 @@ impl<'m> Matcher<'m> {
     /// itself. The 90% gate keeps two different builds, where a small obfuscated class can coincide by chance, out.
     fn same_build(&mut self) {
         let a = self.a;
+        // other platforms of one version share most names but reshuffle a few hundred classes: not the same build
+        let plat = |m: &Model| m.label.split_once('-').map(|x| x.0.to_string());
+        if plat(a).is_some() && plat(a) != plat(self.b) {
+            return;
+        }
         let whole = |n: &Sym, c: &Cls| self.b.has(*n) && c.members.keys().all(|k| self.b_has_member(*n, k));
         let same = a.classes.iter().filter(|(n, c)| whole(n, c)).count();
         if a.classes.is_empty() || same * 10 < a.classes.len() * 9 {
@@ -712,7 +717,9 @@ impl<'m> Matcher<'m> {
             if !(self.code && ak.0 == b'M') {
                 continue;
             }
-            let (xa, xb) = (a.m(a.classes[&ao].members[&ak]), b.m(b.classes[&bo].members[&bk]));
+            // a same-build pair can name a member B only inherits (no root entry in bo): no code to compare
+            let (Some(&ia), Some(&ib)) = (a.classes[&ao].members.get(&ak), b.classes[&bo].members.get(&bk)) else { continue };
+            let (xa, xb) = (a.m(ia), b.m(ib));
             if xa.types.len() == xb.types.len() {
                 for (x, y) in xa.types.iter().zip(&xb.types) {
                     if let (Some(x), Some(y)) = (x, y) {
@@ -1043,6 +1050,16 @@ mod tests {
         assert_eq!(m.mm[&(intern("ab"), k("go", "()V"))].0 .1 .1.as_str(), "zz");
         assert_eq!(m.mm[&(intern("ab"), k("hm", "()V"))].0 .1 .1.as_str(), "yy");
         assert_eq!(m.mm[&(intern("ab"), (b'F', intern("q"), intern("I")))].0 .1 .1.as_str(), "pp");
+    }
+    #[test]
+    fn same_build_needs_same_platform() {
+        let quiet = |_: &str| {};
+        let (mut a, mut b) = (build(&|s| s), build(&|s| s));
+        a.label = "macos-6.2".into();
+        b.label = "macos-6.2".into();
+        assert!(Matcher::new(&a, &b, &quiet).run(12).same);
+        b.label = "windows-6.2".into();
+        assert!(!Matcher::new(&a, &b, &quiet).run(12).same);
     }
     #[test]
     fn arity_counts() {

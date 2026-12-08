@@ -29,6 +29,14 @@ pub fn skeleton(desc: &str) -> String {
     out
 }
 
+/// `got` differs from `want` only in returning a class of `b` that extends/implements want's return class (also in `b`).
+pub fn covariant(b: &Model, got: &str, want: &str) -> bool {
+    let ret = |d: &str| d.rsplit_once(')').map(|(p, r)| (p.to_string(), r.strip_prefix('L').and_then(|r| r.strip_suffix(';')).map(str::to_string)));
+    let (Some((gp, Some(g))), Some((wp, Some(w)))) = (ret(got), ret(want)) else { return false };
+    let w = crate::sym::intern(&w);
+    gp == wp && b.has(w) && b.ancestors(crate::sym::intern(&g)).contains(&w)
+}
+
 type Index = FxMap<MRef, ISet<Ref3>>;
 
 /// root member -> the methods (owner, name, desc) that call/access it.
@@ -460,8 +468,8 @@ impl<'r, 'm> ModResolver<'r, 'm> {
         }
         let mut why: FxMap<Key, &'static str> = FxMap::default();
         let mut passing: Vec<Key> = Vec::new();
-        for &k in &cands {
-            let mut w = Self::hard_ok(xa, self.b_decl(bo, k).1, want_d);
+        let check = |k: Key, want: Option<Sym>| -> Option<&'static str> {
+            let mut w = Self::hard_ok(xa, self.b_decl(bo, k).1, want);
             if w.is_none() && kind == b'M' {
                 for (_, dec) in inners {
                     let Some(dec) = dec.as_ref().filter(|d| d.accept) else { continue };
@@ -471,11 +479,27 @@ impl<'r, 'm> ModResolver<'r, 'm> {
                     }
                 }
             }
-            match w {
+            w
+        };
+        for &k in &cands {
+            match check(k, want_d) {
                 Some(w) => {
                     why.insert(k, w);
                 }
                 None => passing.push(k),
+            }
+        }
+        // covariant return: no exact match, but exactly one method with the same parameters returns a B subtype of
+        // the translated return class; the row then carries B's descriptor
+        if let Some(d) = want_d.filter(|_| passing.is_empty() && kind == b'M' && !ctor) {
+            let cov: Vec<Key> = cands
+                .iter()
+                .copied()
+                .filter(|k| why.get(k) == Some(&"descriptor") && covariant(m.b, k.2.as_str(), d.as_str()) && check(*k, Some(k.2)).is_none())
+                .collect();
+            if cov.len() == 1 {
+                why.remove(&cov[0]);
+                passing = cov;
             }
         }
         let p = m.mm.get(&ra);
@@ -570,5 +594,28 @@ impl<'r, 'm> ModResolver<'r, 'm> {
             Some("static") => Decision::flag(Some(pred(best)), s, "static/instance changed", None),
             _ => Decision::gone("member removed (no candidate with the same descriptor)"),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::classfile::parse_class;
+    use crate::testutil::{class_bytes, ClassDef};
+
+    #[test]
+    fn covariant_return() {
+        let def = |name, sup| ClassDef { name, sup, fields: vec![], methods: vec![] };
+        let raw = [def("T", "java/lang/Object"), def("S", "T"), def("U", "java/lang/Object")]
+            .iter()
+            .map(|d| parse_class(&class_bytes(d), true).unwrap())
+            .collect();
+        let b = Model::from_classes(raw, "t", true);
+        assert!(covariant(&b, "(I)LS;", "(I)LT;"));
+        assert!(!covariant(&b, "(J)LS;", "(I)LT;")); // params differ
+        assert!(!covariant(&b, "(I)LU;", "(I)LT;")); // not a subtype
+        assert!(!covariant(&b, "(I)LT;", "(I)LS;")); // supertype
+        assert!(!covariant(&b, "(I)LS;", "(I)LGone;")); // old return class not in B
+        assert!(!covariant(&b, "(I)[LS;", "(I)[LT;")); // arrays: not handled
     }
 }
