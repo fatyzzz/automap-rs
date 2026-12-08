@@ -20,6 +20,8 @@ pub struct Method {
     pub types: Vec<Option<Sym>>,
     pub ninsn: u32,
     pub ops: u32,
+    /// putstatic target -> the last string constant loaded since the previous putstatic (constant labels)
+    pub labels: Vec<(Ref3, Sym)>,
 }
 
 #[derive(Default, Debug)]
@@ -298,6 +300,7 @@ fn walk(pool: &mut Pool, start: usize, length: usize, m: &mut Method, calls: &mu
     let mut p = start;
     let mut h: u32 = 0;
     let mut n: u32 = 0;
+    let mut last: Option<Sym> = None;
     while p < end {
         let op = u1(d, p)?;
         n += 1;
@@ -308,7 +311,8 @@ fn walk(pool: &mut Pool, start: usize, length: usize, m: &mut Method, calls: &mu
                 match pool.get(k) {
                     Cp::One(8, s) => {
                         let s = pool.utf(s as usize)?;
-                        m.strings.push(s)
+                        m.strings.push(s);
+                        last = Some(s);
                     }
                     Cp::One(7, s) => {
                         let s = pool.utf(s as usize)?;
@@ -320,6 +324,11 @@ fn walk(pool: &mut Pool, start: usize, length: usize, m: &mut Method, calls: &mu
             0xb2..=0xb5 => {
                 let r = pool.reference(u2(d, p + 1)? as usize)?;
                 m.fields.push((op, r));
+                if op == 0xb3 {
+                    if let Some(s) = last.take() {
+                        m.labels.push((r, s));
+                    }
+                }
             }
             0xb6..=0xb9 => calls.push(Call::Ref(pool.reference(u2(d, p + 1)? as usize)?)),
             0xba => calls.push(Call::Indy(u2(d, p + 1)?)),

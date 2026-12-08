@@ -432,7 +432,13 @@ impl<'r, 'm> ModResolver<'r, 'm> {
         }
         let (ao, ka) = ra;
         let xa = m.a.m(m.a.classes[&ao].members[&ka]);
-        let Some(&(bo, _, _)) = m.cm.get(&ao) else { return Decision::gone("declaring class removed") };
+        // the declaring ancestor is gone (e.g. an interface folded into the owner): look in the owner's counterpart,
+        // among members no A member claims yet
+        let (bo, folded) = match m.cm.get(&ao) {
+            Some(&(bo, _, _)) => (bo, false),
+            None if ao != owner && m.b.has(bowner) => (bowner, true),
+            None => return Decision::gone("declaring class removed"),
+        };
         let cb = &m.b.classes[&bo];
         let ctor = ka.1.as_str().starts_with('<');
         let mut cands: Vec<Key> = cb
@@ -445,6 +451,9 @@ impl<'r, 'm> ModResolver<'r, 'm> {
         if !ctor {
             let ov = self.b_overrides.get(&bo).into_iter().flatten();
             cands.extend(ov.filter(|k| k.0 == kind && m.b.resolve(bo, **k).is_some_and(|r| !m.rmm.contains_key(&r))));
+        }
+        if folded {
+            cands.retain(|k| m.b.resolve(bo, *k).is_some_and(|r| !m.rmm.contains_key(&r)));
         }
         if cands.is_empty() {
             return Decision::gone(format!("member removed (class has no {} left)", if kind == b'F' { "fields" } else { "methods" }));
@@ -492,6 +501,13 @@ impl<'r, 'm> ModResolver<'r, 'm> {
                 }
             }
         }
+        // static constants (enum-like instances) whose <clinit> stores a distinct string label in each
+        if let Some(la) = m.a.labels.get(&(ao, ka.1)).filter(|_| kind == b'F') {
+            let hit: Vec<Key> = passing.iter().filter(|k| m.b.labels.get(&(bo, k.1)) == Some(la)).copied().collect();
+            if hit.len() == 1 {
+                return Decision::acc(pred(hit[0]), 0.95, "clinit-label", la.as_str().to_string(), None);
+            }
+        }
         if std::env::var_os("AUTOMAP_DEBUG").is_some() {
             let ca = self.ca.get(&ra).map_or(0, |v| v.len());
             eprintln!("    cands {:?}", cands.iter().filter(|k| k.2 == ka.2).map(|k| k.1).collect::<Vec<_>>());
@@ -510,6 +526,14 @@ impl<'r, 'm> ModResolver<'r, 'm> {
             let second = scored.iter().skip(1).filter(rival).map(|x| x.0 .0).next().unwrap_or(0.0);
             if (best >= 0.5 && best - second >= 0.15) || (scored.len() == 1 && best >= 0.35) {
                 return Decision::acc(pred(k), 0.9, "verified", format!("{:.2} vs {:.2}", best, second), body);
+            }
+            // look-alike bodies (accessors of different fields): the best touches exactly the matched fields, no rival
+            // comes close
+            if best >= 0.5 && kind == b'M' && m.code {
+                let fs = |kk: Key| self.field_sim(xa, self.b_decl(bo, kk).1).unwrap_or(0.0);
+                if fs(k) >= 0.99 && scored.iter().skip(1).filter(rival).all(|x| fs(x.1) <= 0.5) {
+                    return Decision::acc(pred(k), 0.85, "verified+fields", format!("{:.2} vs {:.2}", best, second), body);
+                }
             }
             // an exact tie: members keep their declaration order, so with as many same-descriptor members on both
             // sides the one at the same position wins

@@ -149,6 +149,8 @@ pub struct Model {
     pub mentions: IMap<MRef, Vec<Sym>>,
     /// root -> declared overrides with their code
     pub overrides: IMap<MRef, Vec<(Sym, MemId)>>,
+    /// (class, static field) -> the string <clinit> loads right before storing it, when unique in the class
+    pub labels: FxMap<(Sym, Sym), Sym>,
     anc: Vec<Vec<Sym>>, // by class index
 }
 
@@ -225,6 +227,15 @@ impl Model {
         }
         m.set_roots(&decl);
         if code {
+            for ci in &raw {
+                let Some(cl) = ci.methods.iter().find(|mi| mi.name.as_str() == "<clinit>") else { continue };
+                let own: Vec<(Sym, Sym)> = cl.labels.iter().filter(|(r, _)| r.0 == ci.name).map(|(r, s)| (r.1, *s)).collect();
+                for &(f, s) in &own {
+                    if own.iter().filter(|x| x.1 == s).count() == 1 {
+                        m.labels.insert((ci.name, f), s);
+                    }
+                }
+            }
             for ci in &raw {
                 for mi in &ci.methods {
                     for &(o, n, d) in &mi.calls {
@@ -440,5 +451,23 @@ mod tests {
         assert_eq!(desc_types("(I[[LA;JLjava/lang/String;)LB;"), vec!["A", "java/lang/String", "B"]);
         assert_eq!(desc_types("L;LA;"), vec!["A"]);
         assert_eq!(map_desc("(LA;LB;)V", |n| Some(if n == "A" { Some(intern("Z")) } else { None })).unwrap(), "(LZ;LB;)V");
+    }
+
+    #[test]
+    fn clinit_labels() {
+        use crate::testutil::{class_bytes, ClassDef, Op};
+        let ops = vec![
+            Op::Ldc("one"), Op::Put("K", "a", "LK;"),
+            Op::Ldc("two"), Op::Put("K", "b", "LK;"),
+            Op::Put("K", "c", "LK;"), // no string since the last store: no label
+            Op::Ldc("dup"), Op::Put("K", "d", "LK;"),
+            Op::Ldc("dup"), Op::Put("K", "e", "LK;"), // shared label: neither keeps it
+            Op::Ldc("x"), Op::Put("Other", "f", "LK;"),
+        ];
+        let b = class_bytes(&ClassDef { name: "K", sup: "java/lang/Object", fields: vec![], methods: vec![("<clinit>", "()V", ops)] });
+        let m = Model::from_classes(vec![crate::classfile::parse_class(&b, true).unwrap()], "t", true);
+        let l = |f: &str| m.labels.get(&(intern("K"), intern(f))).map(|s| s.as_str());
+        assert_eq!((l("a"), l("b"), l("c"), l("d"), l("e")), (Some("one"), Some("two"), None, None, None));
+        assert_eq!(m.labels.len(), 2);
     }
 }

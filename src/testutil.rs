@@ -8,6 +8,8 @@ pub enum Op<'a> {
     Call(&'a str, &'a str, &'a str),
     /// getfield owner name desc
     Get(&'a str, &'a str, &'a str),
+    /// putstatic owner name desc
+    Put(&'a str, &'a str, &'a str),
     Aload0,
 }
 
@@ -100,6 +102,10 @@ pub fn class_bytes(c: &ClassDef) -> Vec<u8> {
                 }
                 Op::Get(o, n, d) => {
                     code.push(0xb4);
+                    code.extend(p.member(9, o, n, d).to_be_bytes());
+                }
+                Op::Put(o, n, d) => {
+                    code.push(0xb3);
                     code.extend(p.member(9, o, n, d).to_be_bytes());
                 }
             }

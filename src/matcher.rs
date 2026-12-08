@@ -692,7 +692,9 @@ impl<'m> Matcher<'m> {
         n
     }
 
-    fn propagate(&mut self) -> (usize, usize) {
+    /// `sup`: also let a matched pair vote for its superclasses when unmatched interfaces sit beside them (a last
+    /// resort once nothing else moves: it can outvote a later similarity match).
+    fn propagate(&mut self, sup: bool) -> (usize, usize) {
         let (a, b) = (self.a, self.b);
         let mut votes: IMap<Sym, IMap<Sym, u32>> = IMap::default();
         let mut mvotes: IMap<MRef, IMap<MRef, u32>> = IMap::default();
@@ -762,6 +764,11 @@ impl<'m> Matcher<'m> {
                 let ub: Vec<Sym> = rb.iter().filter(|y| b.has(**y) && !self.rcm.contains_key(*y)).copied().collect();
                 if ua.len() == 1 && ub.len() == 1 {
                     *votes.entry(ua[0]).or_default().entry(ub[0]).or_default() += 1;
+                }
+            }
+            if let (true, Some(&x), Some(&y)) = (sup, a.classes[&ao].parents.first(), b.classes[&bo].parents.first()) {
+                if free(self, x, y) && a.classes[&ao].parents.len() > 1 {
+                    *votes.entry(x).or_default().entry(y).or_default() += 1;
                 }
             }
         }
@@ -962,8 +969,11 @@ impl<'m> Matcher<'m> {
                 e = self.exact_round(true);
             }
             let mem = self.member_round(false);
-            let (pc, pm) = self.propagate();
-            let s = if e == 0 && pc == 0 { self.similarity_round(0.5, 64) + self.enum_round() } else { 0 };
+            let (mut pc, pm) = self.propagate(false);
+            let mut s = if e == 0 && pc == 0 { self.similarity_round(0.5, 64) + self.enum_round() } else { 0 };
+            if e + mem + pc + pm + s == 0 {
+                (pc, s) = (self.propagate(true).0, 0);
+            }
             (self.log)(&format!(
                 "round {}: exact {}, members {}, vote classes {}, vote members {}, similar {} -> {} classes, {} members",
                 r,
